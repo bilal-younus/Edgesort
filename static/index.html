@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>EdgeSort — live sorting demo</title>
+<style>
+  :root { --bg:#0f1411; --panel:#161d19; --accent:#5DCAA5; --text:#e8e6df; --muted:#8b9089; --danger:#e0735c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:20px 28px; border-bottom:1px solid #232a26; }
+  header h1 { margin:0; font-size:20px; font-weight:600; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:13px; }
+  .grid { display:grid; grid-template-columns: 1.2fr 1fr; gap:20px; padding:24px; max-width:1200px; margin:0 auto; }
+  .panel { background:var(--panel); border:1px solid #232a26; border-radius:12px; padding:18px; }
+  .panel h2 { margin:0 0 12px; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+  video, canvas { width:100%; border-radius:8px; background:#000; }
+  #overlay { margin-top:10px; }
+  .score-row { display:flex; align-items:center; gap:8px; margin:6px 0; font-size:13px; }
+  .score-row .name { width:130px; }
+  .score-row .bar-bg { flex:1; background:#232a26; border-radius:4px; height:8px; overflow:hidden; }
+  .score-row .bar-fill { height:100%; background:var(--accent); }
+  .score-row .pct { width:40px; text-align:right; color:var(--muted); }
+  .alert { background:rgba(224,115,92,.15); border:1px solid var(--danger); color:var(--danger); padding:10px; border-radius:8px; margin-top:10px; font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 4px; border-bottom:1px solid #232a26; }
+  th { color:var(--muted); font-weight:500; }
+  button, input, select { background:#1b231e; border:1px solid #2c352f; color:var(--text); border-radius:6px; padding:7px 10px; font-size:13px; }
+  button { cursor:pointer; }
+  button:hover { border-color: var(--accent); }
+  .rule-form { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
+  #summaryBox { font-size:14px; line-height:1.5; margin-top:10px; min-height:20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>EdgeSort</h1>
+  <p>Live material classification · no-code rules · LLM-powered insights</p>
+</header>
+<div class="grid">
+  <div class="panel">
+    <h2>Live feed</h2>
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas" style="display:none"></canvas>
+    <div id="overlay">
+      <div id="scores"></div>
+      <div id="alertBox"></div>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Rules</h2>
+    <div class="rule-form">
+      <select id="ruleLabel"></select>
+      <input id="ruleConf" type="number" min="0" max="1" step="0.05" value="0.5" style="width:70px">
+      <input id="ruleAction" placeholder="action, e.g. alert">
+      <button onclick="addRule()">Add</button>
+    </div>
+    <table id="rulesTable"><thead><tr><th>Class</th><th>Min conf</th><th>Action</th><th></th></tr></thead><tbody></tbody></table>
+
+    <h2 style="margin-top:20px">Detection log</h2>
+    <table id="logTable"><thead><tr><th>Time</th><th>Class</th><th>Conf</th></tr></thead><tbody></tbody></table>
+
+    <h2 style="margin-top:20px">Insights</h2>
+    <button onclick="getSummary()">Summarize last 50</button>
+    <div id="summaryBox"></div>
+  </div>
+</div>
+
+<script>
+const CATEGORIES = ["cardboard","glass","metal","paper","plastic","contaminated waste"];
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+
+navigator.mediaDevices.getUserMedia({ video: true }).then(stream => {
+  video.srcObject = stream;
+}).catch(err => {
+  document.getElementById("overlay").innerHTML = "<p>Camera access denied: " + err.message + "</p>";
+});
+
+document.getElementById("ruleLabel").innerHTML =
+  CATEGORIES.map(c => `<option value="${c}">${c}</option>`).join("");
+
+async function captureAndClassify() {
+  if (!video.videoWidth) return;
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext("2d").drawImage(video, 0, 0);
+  const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+
+  const res = await fetch("/classify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ image_base64: dataUrl }),
+  });
+  const data = await res.json();
+  renderScores(data.scores);
+  renderAlert(data.triggered_rules);
+  loadLog();
+}
+
+function renderScores(scores) {
+  const entries = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  document.getElementById("scores").innerHTML = entries.map(([label, score]) => `
+    <div class="score-row">
+      <span class="name">${label}</span>
+      <div class="bar-bg"><div class="bar-fill" style="width:${(score * 100).toFixed(0)}%"></div></div>
+      <span class="pct">${(score * 100).toFixed(0)}%</span>
+    </div>`).join("");
+}
+
+function renderAlert(triggered) {
+  const box = document.getElementById("alertBox");
+  box.innerHTML = triggered.length
+    ? triggered.map(t => `<div class="alert">Rule triggered: ${t.action}</div>`).join("")
+    : "";
+}
+
+async function loadRules() {
+  const res = await fetch("/rules");
+  const rules = await res.json();
+  document.querySelector("#rulesTable tbody").innerHTML = rules.map(r => `
+    <tr><td>${r.label}</td><td>${r.min_confidence}</td><td>${r.action}</td>
+    <td><button onclick="delRule(${r.id})">x</button></td></tr>`).join("");
+}
+
+async function addRule() {
+  const label = document.getElementById("ruleLabel").value;
+  const min_confidence = parseFloat(document.getElementById("ruleConf").value);
+  const action = document.getElementById("ruleAction").value || "alert";
+  await fetch("/rules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, min_confidence, action }),
+  });
+  loadRules();
+}
+
+async function delRule(id) {
+  await fetch("/rules/" + id, { method: "DELETE" });
+  loadRules();
+}
+
+async function loadLog() {
+  const res = await fetch("/detections?limit=15");
+  const rows = await res.json();
+  document.querySelector("#logTable tbody").innerHTML = rows.map(r => `
+    <tr><td>${new Date(r.ts).toLocaleTimeString()}</td><td>${r.label}</td>
+    <td>${(r.confidence * 100).toFixed(0)}%</td></tr>`).join("");
+}
+
+async function getSummary() {
+  document.getElementById("summaryBox").innerText = "Thinking…";
+  const res = await fetch("/summary", { method: "POST" });
+  const data = await res.json();
+  document.getElementById("summaryBox").innerText = data.summary;
+}
+
+loadRules();
+loadLog();
+setInterval(captureAndClassify, 1500);
+</script>
+</body>
+</html>
